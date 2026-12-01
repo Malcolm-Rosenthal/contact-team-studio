@@ -1,3 +1,13 @@
+import {
+  parseBlocks,
+  isSectionIncluded,
+  toggleSectionCascade,
+  loadReaderConfig,
+  saveReaderConfig,
+  publishReaderDraft,
+  type ReaderConfig,
+  type PublishCreds,
+} from './reader-publish';
 import './style.css';
 import { createStudioEditor } from './editor';
 import { markdownToTiptapJSON, type BibleEntry, type OutlineType } from './markdown';
@@ -24,11 +34,23 @@ type DrawerTab = 'outline' | 'research' | 'bible' | 'stats' | null;
 let currentMd = '';
 let bibleEntries: BibleEntry[] = [];
 let statHistory: StatSnapshot[] = [];
+let readerConfig: ReaderConfig = { key: '', overrides: {} };
 let activeDrawer: DrawerTab = null;
 let isRawMode = false;
 let bibleCategoryFilter = 'All';
 let saveTimer: number | undefined;
 let dragSourceIdx: number | null = null;
+
+function getPublishCreds(): PublishCreds | null {
+  const cfg = loadConfig();
+  if (!cfg) return null;
+  return {
+    owner: cfg.owner,
+    dataRepo: cfg.repo,
+    studioRepo: 'contact-team-studio',
+    token: cfg.token,
+  };
+}
 
 // --- THEME ---
 const savedTheme = localStorage.getItem('contact-team-theme') || 'warm';
@@ -188,8 +210,13 @@ function renderDrawer() {
 function renderOutlineDrawer() {
   drawerTitle.textContent = 'Outline';
   const { preamble, sections } = parseSections(currentMd);
+  const blocks = parseBlocks(currentMd);
 
   drawerBody.innerHTML = `
+    <div class="reader-publish-bar">
+      <button class="btn-primary" id="btn-publish-reader">Publish Reader</button>
+      <button class="btn-secondary" id="btn-copy-reader">Copy Link</button>
+    </div>
     <div class="drawer-controls">
       <select id="add-sec-type">
         <option value="part">Part</option>
@@ -203,6 +230,56 @@ function renderOutlineDrawer() {
     </div>
     <div class="outline-list" id="outline-list"></div>
   `;
+
+  const publishBtn = document.querySelector<HTMLButtonElement>('#btn-publish-reader')!;
+  const copyBtn = document.querySelector<HTMLButtonElement>('#btn-copy-reader')!;
+
+  publishBtn.addEventListener('click', async () => {
+    const creds = getPublishCreds();
+    if (!creds) {
+      alert('Configure GitHub settings (⚙) first.');
+      return;
+    }
+    publishBtn.disabled = true;
+    publishBtn.textContent = 'Publishing…';
+    try {
+      if (!readerConfig.key) {
+        readerConfig = await loadReaderConfig(creds);
+      }
+      const url = await publishReaderDraft(currentMd, readerConfig, creds);
+      try {
+        await navigator.clipboard.writeText(url);
+        publishBtn.textContent = 'Published! Link copied (~60s)';
+      } catch {
+        publishBtn.textContent = 'Published! (~60s)';
+        prompt('Reader link (live in ~60s):', url);
+      }
+      window.setTimeout(() => {
+        publishBtn.textContent = 'Publish Reader';
+        publishBtn.disabled = false;
+      }, 4000);
+    } catch (err) {
+      alert(`Publish failed: ${(err as Error).message}`);
+      publishBtn.textContent = 'Publish Reader';
+      publishBtn.disabled = false;
+    }
+  });
+
+  copyBtn.addEventListener('click', async () => {
+    const creds = getPublishCreds();
+    if (!creds || !readerConfig.key) {
+      alert('Hit "Publish Reader" once first to generate your share link.');
+      return;
+    }
+    const url = `https://${creds.owner.toLowerCase()}.github.io/${creds.studioRepo}/read.html#${readerConfig.key}`;
+    try {
+      await navigator.clipboard.writeText(url);
+      copyBtn.textContent = 'Copied ✓';
+      window.setTimeout(() => (copyBtn.textContent = 'Copy Link'), 2000);
+    } catch {
+      prompt('Reader link:', url);
+    }
+  });
 
   document.querySelector('#btn-add-sec')!.addEventListener('click', () => {
     const type = (document.querySelector('#add-sec-type') as HTMLSelectElement).value as OutlineType;
@@ -227,14 +304,35 @@ function renderOutlineDrawer() {
         ? `Ch ${sec.displayNumber}`
         : sec.type;
 
+    const showCb = sec.type === 'part' || sec.type === 'chapter' || sec.type === 'scene';
+    const checked = showCb && idx < blocks.length && isSectionIncluded(blocks, idx, readerConfig);
+
     card.innerHTML = `
       <span class="drag-handle" title="Drag to reorder">⋮⋮</span>
+      ${showCb ? `<input type="checkbox" class="reader-vis-cb" ${checked ? 'checked' : ''} title="Include in shared reader" />` : ''}
       <span class="type-pill type-${sec.type}">${label}</span>
       <span class="sec-name" title="Click to jump">${escapeHtml(sec.name)}</span>
       <span class="sec-words">${sec.cumulativeWords.toLocaleString()}w</span>
       <button class="mini-btn btn-rename" title="Rename">✎</button>
       <button class="mini-btn btn-del" title="Remove heading (keeps prose)">✕</button>
     `;
+
+    // Reader visibility toggle (cascades to children & syncs reader.json)
+    const visCb = card.querySelector<HTMLInputElement>('.reader-vis-cb');
+    if (visCb && idx < blocks.length) {
+      visCb.addEventListener('change', async () => {
+        readerConfig = toggleSectionCascade(blocks, idx, visCb.checked, readerConfig);
+        renderOutlineDrawer();
+        const creds = getPublishCreds();
+        if (creds && readerConfig.key) {
+          try {
+            await saveReaderConfig(creds, readerConfig);
+          } catch (err) {
+            console.warn('Could not save reader.json:', err);
+          }
+        }
+      });
+    }
 
     // Jump to heading in editor
     card.querySelector('.sec-name')!.addEventListener('click', () => jumpToHeading(idx));
@@ -548,6 +646,17 @@ async function loadFromLocal() {
   }
 }
 
+async function syncReaderConfig() {
+  const creds = getPublishCreds();
+  if (!creds) return;
+  try {
+    readerConfig = await loadReaderConfig(creds);
+    if (activeDrawer === 'outline') renderOutlineDrawer();
+  } catch (err) {
+    console.warn('Could not load reader.json:', err);
+  }
+}
+
 async function runSync() {
   if (!loadConfig()) {
     syncBtn.textContent = 'Setup ⚙';
@@ -574,6 +683,7 @@ async function runSync() {
 
   if (res.status === 'synced') {
     await loadFromLocal();
+    await syncReaderConfig();
     syncBtn.textContent = 'Synced ✓';
     syncBtn.classList.remove('dirty');
   } else if (res.status === 'offline') {
@@ -590,6 +700,7 @@ async function runSync() {
       }
     }
     await loadFromLocal();
+    await syncReaderConfig();
     syncBtn.textContent = 'Synced ✓';
     syncBtn.classList.remove('dirty');
   } else if (res.status === 'error') {

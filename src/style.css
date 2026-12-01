@@ -468,3 +468,7 @@ body {
     font-size: 16px;
   }
 }
+
+.reader-publish-bar { display: flex; gap: 6px; margin-bottom: 10px; }
+.reader-publish-bar button { flex: 1; }
+.reader-vis-cb { accent-color: var(--accent); cursor: pointer; flex-shrink: 0; }
